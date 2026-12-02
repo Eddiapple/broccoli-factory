@@ -1,0 +1,62 @@
+# Generic job runner. Holds no methods and no media: each job's script is fetched at run time from private storage,
+# and its results and log go back to private storage. Nothing a job produces stays here.
+name: runner
+on:
+  push:
+    branches: [main]
+    paths: [job.json]
+  workflow_dispatch:
+concurrency:
+  group: runner-${{ github.sha }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.list.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: python -c "import json;j=json.load(open('job.json'));print('jobs='+json.dumps(j.get('jobs',[j])))" >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJson(needs.plan.outputs.jobs) }}
+    name: job ${{ strategy.job-index }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libegl1 libgles2 libgl1 > /dev/null
+          pip install -q kaggle six opencv-python-headless numpy soundfile
+      - name: Access (secret, never printed)
+        env:
+          KAGGLE_TOKEN: ${{ secrets.KAGGLE_TOKEN }}
+        run: mkdir -p ~/.kaggle && printf '%s' "$KAGGLE_TOKEN" > ~/.kaggle/access_token && chmod 600 ~/.kaggle/access_token
+      - name: Inputs
+        env:
+          JOB: ${{ toJson(matrix.job) }}
+        run: |
+          sudo mkdir -p /kaggle/input /kaggle/working /kaggle/temp /kaggle/scripts && sudo chown -R "$USER" /kaggle
+          python - <<'PY' > /dev/null 2>&1
+          import json, os, subprocess
+          job = json.loads(os.environ["JOB"])
+          subprocess.run(["kaggle", "datasets", "download", job["scripts"], "-p", "/kaggle/scripts", "--unzip"], check=True)
+          for d in job.get("datasets", []):
+              subprocess.run(["kaggle", "datasets", "download", d, "-p", f"/kaggle/input/{d.split('/')[1]}", "--unzip"], check=True)
+          for k in job.get("kernels", []):
+              subprocess.run(["kaggle", "kernels", "output", k, "-p", f"/kaggle/input/{k.split('/')[1]}"], check=True)
+          PY
+      - name: Run
+        run: python "/kaggle/scripts/${{ matrix.job.script }}" ${{ matrix.job.args }} > /kaggle/working/log.txt 2>&1
+      - name: Results to private storage
+        if: always()
+        run: |
+          cd /kaggle/working
+          printf '{"title": "%s", "id": "%s", "licenses": [{"name": "other"}]}' "${{ matrix.job.out }}" "${{ matrix.job.owner }}/${{ matrix.job.out }}" > dataset-metadata.json
+          kaggle datasets create -p . > /dev/null 2>&1 || kaggle datasets version -p . -m update > /dev/null 2>&1
