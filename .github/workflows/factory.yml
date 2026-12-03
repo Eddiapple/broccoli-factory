@@ -52,7 +52,9 @@ jobs:
           cd /kaggle/working
           python - <<'PY'
           import json
+          import os
           job = json.load(open("/kaggle/job.json"))
-          json.dump({"title": job["out"], "id": f"{job['owner']}/{job['out']}", "licenses": [{"name": "other"}]}, open("dataset-metadata.json", "w"))
+          out = f"{job['out']}-{os.environ['GITHUB_RUN_ID']}"  # a NEW private store per run (updating an old one failed silently)
+          json.dump({"title": out, "id": f"{job['owner']}/{out}", "licenses": [{"name": "other"}]}, open("dataset-metadata.json", "w"))
           PY
-          kaggle datasets create -p . > /dev/null 2>&1 || kaggle datasets version -p . -m update > /dev/null 2>&1
+          kaggle datasets create -p . > /dev/null 2>&1 && echo stored || echo "store failed"
